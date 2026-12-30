@@ -140,8 +140,9 @@ def _explain(differences: list[Difference], items: list[FilterComparison], alpha
             ex = []
             if c.example_parse_failure:
                 e = c.example_parse_failure
+                resp = e["response"].strip().splitlines()[-4:] or ["(empty response)"]
                 ex = [f"run {e['run']}, doc {e['doc_id']}, end of response:",
-                      *("  " + line for line in e["response"].strip().splitlines()[-4:]),
+                      *("  " + line for line in resp),
                       "end of gold answer:",
                       *("  " + line for line in e["target"].strip().splitlines()[-2:])]
             findings.append(Finding(
@@ -184,6 +185,14 @@ def _explain(differences: list[Difference], items: list[FilterComparison], alpha
         if c.binary and c.p_value is not None and n:
             flips = c.a_only_right + c.b_only_right
             gap = _pts(c.delta or 0.0)
+            on = f" on the {n} shared items" if (c.only_a or c.only_b) else ""
+            if flips and not c.delta:
+                findings.append(Finding(
+                    "info", f"{where}: same score{on}, but {flips} answers changed",
+                    f"{c.b_only_right} items improved and {c.a_only_right} got worse, which "
+                    "cancel out."))
+                continue
+            gap = gap + on
             if c.p_value < alpha:
                 findings.append(Finding(
                     "info", f"{where}: the {gap} gap is larger than chance",
@@ -212,8 +221,35 @@ def _explain(differences: list[Difference], items: list[FilterComparison], alpha
             LOW, f"{len(medium)} medium-impact setting(s) differ",
             "; ".join(f"{d.key}: {_fmt_value(d.a, 30)} -> {_fmt_value(d.b, 30)}"
                       for d in medium[:6])))
+    findings = _merge_filters(findings)
     findings.sort(key=lambda f: SEVERITY_ORDER[f.severity])
     return findings
+
+
+_FILTER_RE = re.compile(r"^(?P<task>[^\[]+?) \[(?P<filter>[^\]]+)\]:")
+
+
+def _merge_filters(findings: list[Finding]) -> list[Finding]:
+    """Fold "task [strict]: X" and "task [flexible]: X" into one finding when the rest of
+    the finding is identical, so one cause isn't reported once per filter."""
+    merged: list[Finding] = []
+    seen: dict[tuple, int] = {}
+    for f in findings:
+        m = _FILTER_RE.match(f.title)
+        if not m:
+            merged.append(f)
+            continue
+        rest = f.title[m.end():]
+        key = (f.severity, m.group("task"), rest, f.detail, tuple(f.example))
+        if key in seen:
+            prev = merged[seen[key]]
+            pm = _FILTER_RE.match(prev.title)
+            filters = pm.group("filter") + ", " + m.group("filter")
+            prev.title = f"{m.group('task')} [{filters}]:{rest}"
+            continue
+        seen[key] = len(merged)
+        merged.append(f)
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -244,11 +280,6 @@ def audit_run(run: Run) -> AuditReport:
             f"{model} looks instruction-tuned, but prompts were sent as plain text. Model cards "
             "usually report scores with --apply_chat_template; plain prompts can score much "
             "lower or higher."))
-    if model and chat and not _CHAT_MODEL_RE.search(model):
-        findings.append(Finding(
-            LOW, "chat template applied to what may be a base model",
-            f"{model} does not look chat-tuned, yet a chat template was applied. Check that "
-            "this is intended."))
 
     limit = run.config.get("limit")
     for task, counts in res.get("n-samples", {}).items():
@@ -267,11 +298,23 @@ def audit_run(run: Run) -> AuditReport:
                                                                     key=lambda x: x[1])
             if hi[1] - lo[1] >= 0.10:
                 task, metric = key.split("|")
+                rates = parse_failure_rates(run.samples.get(task, []))
+                lo_fails = rates.get(lo[0], (0, 0, 0))[1]
+                hi_fails = rates.get(hi[0], (0, 0, 0))[1]
+                if not rates:
+                    why = ("The filters pull different answers out of the same responses; "
+                           "rerun with --log_samples to see which.")
+                elif lo_fails > hi_fails:
+                    why = (f"'{lo[0]}' found no answer in {lo_fails} responses, so the model's "
+                           "answers are often not in the format it expects.")
+                else:
+                    why = (f"'{lo[0]}' found an answer but a wrong one more often, for example "
+                           "by picking up a number from the working instead of the final "
+                           "answer.")
                 findings.append(Finding(
                     HIGH, f"{task}: answer extraction decides the score",
                     f"{metric} is {hi[1]:.3f} with filter '{hi[0]}' but {lo[1]:.3f} with "
-                    f"'{lo[0]}'. The model's answers are often not in the format the stricter "
-                    "filter expects; report which filter you use."))
+                    f"'{lo[0]}'. {why} Report which filter your number uses."))
 
     for task, rows in run.samples.items():
         for filt, (gen, fails, empty) in parse_failure_rates(rows).items():

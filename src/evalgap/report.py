@@ -71,6 +71,15 @@ def _findings_md(findings: list[Finding]) -> list[str]:
     return out
 
 
+def _no_findings(report: DiffReport) -> str:
+    if not report.differences:
+        return "No differences found."
+    if report.items:
+        return ("Scores and per-item results match. The settings below differ but did not "
+                "change any result on these items.")
+    return "No differences that usually move scores."
+
+
 def render_diff(report: DiffReport, fmt: str = "text", verbose: bool = False) -> str:
     if fmt == "json":
         return json.dumps(report.as_dict(), indent=2, default=str)
@@ -83,12 +92,12 @@ def render_diff(report: DiffReport, fmt: str = "text", verbose: bool = False) ->
                 "### Scores", ""]
         out += _md_table(headers, _score_rows(report.scores, True))
         out += ["", "### Findings", ""]
-        out += _findings_md(report.findings) or ["No differences found."]
+        out += _findings_md(report.findings) or [_no_findings(report)]
     else:
         out += [f"A: {report.a.path}", f"B: {report.b.path}", ""]
         out += _table(headers, _score_rows(report.scores, True))
         out += ["", "Findings"]
-        out += _findings_text(report.findings, verbose) or ["  No differences found."]
+        out += _findings_text(report.findings, verbose) or ["  " + _no_findings(report)]
 
     diffs = report.differences if verbose else [d for d in report.differences
                                                 if d.impact != "low"]
